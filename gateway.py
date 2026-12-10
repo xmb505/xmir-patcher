@@ -22,7 +22,6 @@ import ssh2
 from ssh2.error_codes import LIBSSH2_ERROR_EAGAIN
 from ssh2.utils import wait_socket
 
-import telnetlib
 import ftplib
 
 if sys.version_info < (3,8,0):
@@ -258,7 +257,7 @@ class Gateway():
         time.sleep(dt / 1000 / 1000)
     return ret
 
-  # default password for Telnet
+  # default root password
   def get_xqpassword(self, sn = None):
     if sn is None:
       if not self.device_info:
@@ -750,28 +749,7 @@ class Gateway():
     return -2
 
   def detect_ssh(self, verbose = 1, interactive = True, contimeout = 2, aux_port = 0):
-    ssh_port = self._detect_ssh(verbose, interactive, contimeout, aux_port)
-    if ssh_port > 0:
-      return ssh_port
-    err = ssh_port
-    telnet_en = self.check_telnet(timeout = contimeout, verbose = 0)
-    if not telnet_en:
-      return err
-    passw = 'root'
-    tn = self.get_telnet(verbose = 0, password = passw)
-    if not tn and self.xqpassword:
-      passw = self.xqpassword
-      tn = self.get_telnet(verbose = 0, password = passw)
-    if not tn:
-      return err
-    self.use_ssh = False
-    self.passw = passw
-    ftp_en = self.check_tcp_connect(self.ip_addr, 21, contimeout = 1)
-    if ftp_en:
-      if self.check_ftp(check_upload = True) == 0:
-        self.use_ftp = True
-    return 23
-
+    return self._detect_ssh(verbose, interactive, contimeout, aux_port)
   def ssh_close(self):
     try:
       self.ssh.disconnect()
@@ -823,58 +801,6 @@ class Gateway():
       if verbose:
         die("SSH server not responding (IP: {})".format(self.ip_addr))
       self.shutdown()
-    return None
-
-  def check_telnet(self, timeout = 2, port = 23, verbose = 0):
-    try:
-      tn = telnetlib.Telnet(self.ip_addr, port=port, timeout=timeout)
-      tn.close()
-      return True
-    except Exception as e:
-      if verbose:
-        die(f"TELNET not responding (IP: {self.ip_addr})")
-    return False
-
-  def get_telnet(self, verbose = 0, password = None):
-    from telnetlib import NOP, IAC, SB, NAWS, SE
-    try:
-      tn = telnetlib.Telnet(self.ip_addr, timeout=4)
-    except Exception as e:
-      if verbose:
-        die(f"TELNET not responding (IP: {self.ip_addr})")
-      return None
-    try:
-      p_login = b'login: '
-      p_passw = b'Password: '
-      prompt = f"{self.login}@XiaoQiang:(.*?)# ".encode('ascii')
-      idx, obj, output = tn.expect([p_login, prompt], timeout=2)
-      if idx < 0:
-        raise Exception('TELNET auth error (1)')
-      tn.sock.sendall(IAC + SB + NAWS + b'\x03\xE8\x00\x20' + IAC + SE)
-      if idx > 0:
-        tn.prompt = obj.group()
-        tn.write(b"echo 123 >/dev/null\n")
-        tn.read_until(b'\r\n' + tn.prompt, timeout = 2)
-        return tn
-      tn.write(f"{self.login}\n".encode('ascii'))
-      idx, obj, output = tn.expect([p_passw, prompt], timeout=2)
-      if idx < 0:
-        raise Exception('TELNET auth error (2)')
-      if idx > 0:
-        tn.prompt = obj.group()
-        return tn
-      if password is None:
-        password = self.passw
-      tn.write(f"{password}\n".encode('ascii'))
-      idx, obj, output = tn.expect([prompt], timeout=2)
-      if idx < 0:
-        raise Exception('TELNET auth error (3)')
-      tn.prompt = obj.group()
-      return tn
-    except Exception as e:
-      #print(e)
-      if verbose:
-        die(f"Can't login to TELNET (IP: {self.ip_addr})")
     return None
 
   def check_ftp(self, check_upload = False, timeout = None):
@@ -930,28 +856,14 @@ class Gateway():
     return None
 
   def ping(self, verbose = 2, contimeout = None):
-    if self.use_ssh:
-      ssh = self.get_ssh(verbose, contimeout)
-      if not ssh:
-        return False
-    else:
-      tn = self.get_telnet(verbose)
-      if not tn:
-        return False
-      if self.use_ftp:
-        ftp = self.get_ftp(verbose)
-        if not ftp:
-          return False
-    return True
+    ssh = self.get_ssh(verbose, contimeout)
+    return bool(ssh)
 
   def run_cmd(self, command, msg = None, timeout = None, die_on_error = True, reboot = False):
     error = 0
     reslist = [ ]
     self.errcode = -1
-    if self.use_ssh:
-        ssh = self.get_ssh(self.verbose)
-    else:
-        tn = self.get_telnet(self.verbose)
+    ssh = self.get_ssh(self.verbose)
     if msg:
         print(msg)
     cmdlist = [ ]
@@ -1003,37 +915,8 @@ class Gateway():
                 self.errcode = -2
                 reslist.append(None)
             ssh.set_timeout(saved_timeout)
-        else: # telnet
-            end = b'echo -e "\\xA6$?\\xA7\\xB8_END"'
-            try:
-                tn.write(cmd.encode('latin1') + b'\n' + end + b'\n')
-                res = tn.read_until(b'\xA7\xB8_END\r\n' + tn.prompt, timeout = 4 if timeout is None else timeout)
-                p1 = res.find(b'\r\n')
-                p2 = res.rfind(b'\r\n' + tn.prompt + end)
-                p3 = res.rfind(b'\r\n\xA6')
-                p4 = res.rfind(b'\xA7\xB8_END')
-                if p1 < 0 or p2 < 0 or p3 < 0 or p4 < 0 or p3 >= p4:
-                    if die_on_error:
-                        die('TELNET: execute command: incorrect response (1)')
-                    reslist.append(None)
-                    self.errcode = -2
-                else:
-                    self.errcode = int(res[p3+3:p4].decode(), 10)
-                    res = res[p1+2:p2].decode('latin1')
-                    res = res.replace('\r\n', '\n')
-                    reslist.append(res if res != '\n' else '')
-            except Exception as e:
-                error = -4
-                if die_on_error:
-                    die(f'TELNET: execute command error: "{e}"')
         if error != 0:
             break
-    if not self.use_ssh: # telnet
-        try:
-            tn.write(b"exit\n")
-            tn.close()
-        except Exception:
-            pass
     if error == 0:
         return reslist if isinstance(command, list) else reslist[0]
     else:
@@ -1063,42 +946,6 @@ class Gateway():
         ftp = self.get_ftp(self.verbose)
         with open(fn_local, 'wb') as file:
             ftp.retrbinary('RETR ' + fn_remote, file.write)
-    else: # telnet
-        os.remove(fn_local) if os.path.exists(fn_local) else None
-        size = self.get_remote_file_size(fn_remote)
-        if size < 0:
-            return False
-        if size == 0:
-            with open(fn_local, 'wb') as file:
-                pass
-            return True
-        tn = self.get_telnet(self.verbose)
-        fin = b" ; echo 'X''_FIN_''X'"
-        blksize = 64*1000
-        filesize = 0
-        with open(fn_local, 'wb') as file:
-            while filesize < size:
-                count = blksize
-                if filesize + count > size:
-                    count = size - filesize
-                cmd = f"dd if='{fn_remote}' iflag=skip_bytes,count_bytes skip={filesize} count={count} 2>/dev/null | base64"
-                tn.write(cmd.encode('latin1') + fin + b'\n')
-                res = tn.read_until(b'X_FIN_X\r\n' + tn.prompt, timeout = 4)
-                p1 = res.find(b'\r\n')
-                p2 = res.rfind(b'X_FIN_X\r\n')
-                if p1 < 0 or p2 < 0 or p1 >= p2:
-                    break
-                data = base64.standard_b64decode(res[p1+2:p2].replace(b'\r\n', b''))
-                filesize += len(data)
-                file.write(data)
-        try:
-            tn.write(b"exit\n")
-            tn.close()
-        except Exception:
-            pass
-        if filesize != size:
-            os.remove(fn_local) if os.path.exists(fn_local) else None
-            return False
     return True
 
   def upload(self, fn_local, fn_remote, md5chk = True, verbose = 1):
@@ -1125,39 +972,6 @@ class Gateway():
         ftp = self.get_ftp(self.verbose)
         with open(fn_local, 'rb') as file:
             ftp.storbinary('STOR ' + fn_remote, file)
-    else: # telnet
-        with open(fn_local, 'rb') as file:
-            data = file.read()
-        data = gzip.compress(data, compresslevel = 9)
-        data = base64.standard_b64encode(data)
-        fn_remote_tmp = '/tmp/_T_' + os.path.basename(fn_remote)
-        if len(fn_remote_tmp) > 80:
-            raise ValueError('Incorrect length of filename')
-        self.run_cmd(f"rm -f '{fn_remote_tmp}'")
-        tn = self.get_telnet(self.verbose)
-        filesize = 0
-        while filesize < len(data):
-            chunk = data[filesize:filesize+400]
-            if len(chunk) > 0:
-                fopt = b'>' if filesize == 0 else b'>>'
-                cmd = b"echo -n " + chunk + fopt + fn_remote_tmp.encode()
-                tn.write(cmd + b'\n')
-                res = tn.read_until(b'\r\n' + tn.prompt, timeout = 4)
-                p1 = res.find(b'echo -n ')
-                p2 = res.rfind(b'\r\n' + tn.prompt)
-                if p1 < 0 or p2 < 0 or p1 >= p2 or p2 - p1 != len(cmd):
-                    break
-            filesize += len(chunk)
-        try:
-            tn.write(b"exit\n")
-            tn.close()
-        except Exception:
-            pass
-        if filesize != len(data):
-            self.run_cmd(f"rm -f '{fn_remote_tmp}'")
-            return False
-        self.run_cmd(f"rm -f '{fn_remote}' ; cat '{fn_remote_tmp}' | base64 -d | gzip -d > '{fn_remote}'")
-        self.run_cmd(f"rm -f '{fn_remote_tmp}'")
     if md5chk:
         md5_remote = self.get_md5_for_remote_file(fn_remote)
         if md5_remote != md5_local:
@@ -1221,7 +1035,6 @@ class Gateway():
     return hasher.hexdigest()
 
   def post_connect(self, exec_cmd, contimeout = 20, passw = 'root'):
-    telnet_en = False
     self.use_ssh = True
     if passw is not None:
         self.passw = passw
@@ -1230,134 +1043,12 @@ class Gateway():
         print('#### SSH server are activated! ####')
     else:
         print(f"WARNING: SSH server not responding (IP: {self.ip_addr})")
+        return -1
 
-    if not ssh_en:
-        print("")
-        exec_cmd("bdata set telnet_en=1 ; bdata commit")
-        print('Run TelNet server on port 23 ...')
-        exec_cmd("/etc/init.d/telnet enable ; /etc/init.d/telnet restart")
-        time.sleep(0.5)
-        self.use_ssh = False
-        telnet_en = self.ping(verbose = 2)
-        if not telnet_en:
-            # FIXME
-            print(f"ERROR: TelNet server not responding (IP: {self.ip_addr})")
-            return -2
-        print('#### TelNet server are activated! ####')
-
-    if ssh_en or telnet_en:
-        self.run_cmd('nvram set uart_en=1; nvram set boot_wait=on; nvram commit')
-        self.run_cmd('nvram set bootdelay=3; nvram set bootmenu_delay=5; nvram commit')
-
-    if ssh_en:
-        return 0
-
-    if telnet_en:
-        self.install_dropbearmulti(force = False, die_on_error = True)
-        return 0
-
-    return -1
+    self.run_cmd('nvram set uart_en=1; nvram set boot_wait=on; nvram commit')
+    self.run_cmd('nvram set bootdelay=3; nvram set bootmenu_delay=5; nvram commit')
+    return 0
    
-  def install_dropbearmulti(self, force = True, die_on_error = False):
-    rc, msg = self._install_dropbearmulti(force = force)
-    if rc and die_on_error:
-        die(msg)
-    return rc, msg
-    
-  def _install_dropbearmulti(self, force = True):
-    if True:
-        arch = self.run_cmd("cat /etc/openwrt_release | grep DISTRIB_ARCH=")
-        if not arch:
-            return 10, 'TELNET: Cannot read remote file /etc/openwrt_release'
-        pos = arch.find("DISTRIB_ARCH='")
-        if pos < 0:
-            return 20, 'TELNET: Cannot detect arch for remote device'
-        arch = arch[pos+1:].split("'")[1]
-        print(f'ARCH = {arch}')
-        arch_suffix = None
-        if arch.startswith('arm_'):
-            arch_suffix = '_armv7a'
-        if arch.startswith('aarch64'):
-            arch_suffix = '_arm64'
-        if arch.startswith('mips'):
-            arch_suffix = '_mips'
-        if not arch_suffix:
-            return 30, f'TELNET: Unknown arch = "{arch}"'
-        self.run_cmd(r'echo -e "root\nroot" | passwd root')
-        self.run_cmd(r'kill -9 `pgrep dropbearmulti` &>/dev/null')
-        fn_local = f'data/payload_ssh/dropbearmulti{arch_suffix}'
-        fn_remote = '/tmp/dropbearmulti'
-        md5_local = self.get_md5_for_local_file(fn_local)
-        if not(md5_local) or isinstance(md5_local, int) or len(md5_local) != 32:
-            return 40, f'File "{fn_local}" not found'
-        md5 = self.get_md5_for_remote_file(fn_remote)
-        if md5 != md5_local:
-            if not self.upload(fn_local, fn_remote):
-                return 50, f'TELNET: Cannot upload file "{fn_local}" to device'
-        self.run_cmd('chmod +x /tmp/dropbearmulti')
-        self.run_cmd('[ -d /etc/dropbear ] || { mkdir -p /etc/dropbear ; chown root /etc/dropbear ; chmod 0755 /etc/dropbear; }')
-        if False:
-            # generate host keys
-            fn = '/etc/dropbear/dropbear_ed25519_host_key'
-            fsize = self.get_remote_file_size(fn)
-            if not fsize or fsize <= 0:
-                self.run_cmd(f'rm -f {fn} ; /tmp/dropbearmulti dropbearkey -t ed25519 -f {fn} 2>&- >&-', timeout = 11)
-            fn = '/etc/dropbear/dropbear_ecdsa_host_key'
-            fsize = self.get_remote_file_size(fn)
-            if not fsize or fsize <= 0:
-                self.run_cmd(f'rm -f {fn} ; /tmp/dropbearmulti dropbearkey -t ecdsa -f {fn} 2>&- >&-', timeout = 11)
-            # run dropbearmulti
-            self.run_cmd('/tmp/dropbearmulti -p 122')
-            pass
-        print(f'Install XMiR-SSH ...')
-        xdir = '/etc/crontabs/dropbearmulti'
-        fn_bin = '/usr/sbin/dropbear'
-        fn_BIN = f'{xdir}/dropbear'
-        fn_conf = '/etc/config/dropbear'
-        fn_CONF = f'{xdir}/uci.cfg'
-        fn_initd = '/etc/init.d/dropbear'
-        fn_INITD = f'{xdir}/init.d.sh'
-        fn_INSTALL = f'{xdir}/install.sh'
-        fsize_bin = self.get_remote_file_size(fn_bin)
-        fsize_initd = self.get_remote_file_size(fn_initd)
-        if fsize_bin and fsize_initd and fsize_bin > 0 and fsize_initd > 0:
-            msg = 'SSH: dropbear is found, but it cannot run!'
-            if not force:
-                return 60, msg
-        # install XMiR dropbear
-        self.run_cmd(f'kill -9 `pgrep dropbear` &>/dev/null')
-        #self.run_cmd(f'rm -f {fn_bin} &>/dev/null')
-        self.run_cmd(f'rm -f {fn_conf} &>/dev/null')
-        self.run_cmd(f'mkdir -p {xdir}')
-        self.run_cmd(f'cp -f /tmp/dropbearmulti {fn_BIN}')
-        self.run_cmd(f'chmod +x {fn_BIN}')
-        if not self.upload('data/payload_ssh/dropbear.uci.cfg', fn_CONF):
-            return 70, f'TELNET: Cannot upload file "{fn_CONF}" to device'
-        if not self.upload('data/payload_ssh/dropbear2.init.d.sh', fn_INITD):
-            return 73, f'TELNET: Cannot upload file "{fn_INITD}" to device'
-        if not self.upload('data/payload_ssh/dropbear2.install.sh', fn_INSTALL):
-            return 76, f'TELNET: Cannot upload file "{fn_INSTALL}" to device'
-        uci = [ "uci set firewall.dropbearmulti=include",
-                "uci set firewall.dropbearmulti.type='script'",
-               f"uci set firewall.dropbearmulti.path='{fn_INSTALL}'",
-                "uci set firewall.dropbearmulti.enabled='1'",
-                "uci commit firewall",
-              ]
-        self.run_cmd(';'.join(uci))
-        self.run_cmd(f'chmod +x {fn_INITD} ; chmod +x {fn_INSTALL}')
-        print(f'Run XMiR-SSH ...')
-        self.run_cmd(f'{fn_INSTALL}', timeout = 20)
-        self.use_ssh = True
-        ssh_en = self.ping(verbose = 0, contimeout = 8)
-        if ssh_en:
-            print('#### XMiR-SSH server are activated! ####')
-            return 0, ''
-        return 90, f"installed XMiR-SSH server not responding (IP: {self.ip_addr})"
-    return 1, 'unknown error'
-
-
-#===============================================================================
-
 def import_module(mod_name, gw):
     import importlib.util
     mod_spec = importlib.util.spec_from_file_location(mod_name, f"{mod_name}.py")
@@ -1367,7 +1058,7 @@ def import_module(mod_name, gw):
         mod_object.inited_gw = gw
     mod_spec.loader.exec_module(mod_object)
 
-def create_gateway(timeout = 4, die_if_sshOk = True, die_if_ftpOk = True, web_login = True, ssh_port = 22, try_telnet = False):
+def create_gateway(timeout = 4, die_if_sshOk = True, die_if_ftpOk = True, web_login = True, ssh_port = 22):
     gw = Gateway(timeout = timeout, detect_ssh = False)
     if gw.status < 1:
         die(f"Xiaomi Mi Wi-Fi device not found (IP: {gw.ip_addr})")
@@ -1376,45 +1067,6 @@ def create_gateway(timeout = 4, die_if_sshOk = True, die_if_ftpOk = True, web_lo
     print(f"mac_address = {gw.mac_address}")
     gw.ssh_port = ssh_port if ssh_port else 22
     ret = gw.detect_ssh(verbose = 1, interactive = True)
-    while ret == 23:
-        ret = 0
-        if not try_telnet:
-            break
-        print(f'Detected running TELNET server. Try to start SSH server...')
-        if gw.passw and gw.passw != 'root':
-            print('Default TELNET password =', gw.passw)
-        gw.shutdown()
-        tn = gw.get_telnet(verbose = 0, password = gw.passw)
-        if not tn:
-            print(f'WARNING: Cannot connect to TELNET server')
-            break
-        gw.use_ssh = False
-        gw.run_cmd(r"sed -i 's/release/XXXXXX/g' /etc/init.d/dropbear")
-        gw.run_cmd(r"nvram set ssh_en=1 ; nvram set boot_wait=on ; nvram set bootdelay=3 ; nvram commit")
-        gw.run_cmd(r"echo -e 'root\nroot' | passwd root", die_on_error = False)
-        gw.shutdown()
-        time.sleep(1)
-        gw.passw = 'root'
-        print(f'Use new password for root user = "{gw.passw}"')
-        tn = gw.get_telnet(verbose = 0, password = gw.passw)
-        if not tn:
-            print(f'WARNING: Cannot connect to TelNet server')
-            break
-        gw.shutdown()
-        gw.run_cmd(r"/etc/init.d/dropbear enable; /etc/init.d/dropbear restart")
-        time.sleep(1)
-        ret = gw._detect_ssh(verbose = 1, interactive = True)
-        if ret > 0:
-            break # Ok
-        print(f'Cannot start stock SSH server. Try to start XMiR-SSH server...')
-        rc, msg = gw.install_dropbearmulti(force = True)
-        if rc != 0:
-            print('ERROR:', msg)
-            break
-        ret = gw._detect_ssh(verbose = 1, interactive = True)
-        if ret <= 0:
-            print('ERROR: installed XMiR-SSH server not responding!')
-        break
     if ret > 0:
         if die_if_sshOk:
             die(0, f"SSH server already installed and running (port = {ret})")
